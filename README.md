@@ -1,0 +1,3 @@
+# IND CITY: World Drive
+A browser driving prototype with publicly available, blurred KartaView images. Controls: WASD / arrows, C to switch camera, Q/E for available left/right captured routes. Touch controls supported. Open settings to change location.
+Images: © Grab & KartaView contributors, CC BY-SA 4.0. Map: © OpenStreetMap contributors, ODbL. Photos are fetched on demand; no imagery is stored in the repo. Not a 3D simulated world, and turns depend on nearby compatible capture sequences. The optional Google Maps integration requires the user's own authorized API key; it is not enabled by default.

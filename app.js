@@ -1,0 +1,70 @@
+'use strict';
+const $=id=>document.getElementById(id);
+const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
+const angleDelta=(a,b)=>((a-b+540)%360)-180;
+const state={mode:'karta',speed:0,gear:'D',steer:0,heading:0,dist:0,travel:0,offset:0,paused:false,hold:new Set(),busy:false,sound:false};
+let dragging=false,wheelPtr=null,panorama=null,service=null,googleScript=null,apiReady=false,lastPano='',lastPosition=null,lastStep=0,pendingSince=0,apiKey='',ctxAudio=null,osc=null,engineGain=null,engineFilter=null;
+const canvas=$('practice'),ctx=canvas.getContext('2d');
+const presets={};
+function resize(){const r=canvas.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);canvas.width=Math.round(r.width*d);canvas.height=Math.round(r.height*d);ctx.setTransform(d,0,0,d,0,0)}
+window.addEventListener('resize',resize);resize();
+function drawPractice(){
+ const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;const horizon=h*.43,center=w*.5-state.offset*w*.065,shift=Math.sin(state.travel*.012)*w*.10,sky=ctx.createLinearGradient(0,0,0,horizon);sky.addColorStop(0,'#78b5e0');sky.addColorStop(1,'#d7e5e1');ctx.fillStyle=sky;ctx.fillRect(0,0,w,h);
+ ctx.fillStyle='#fff4d4';ctx.beginPath();ctx.arc(w*.78,h*.15,Math.min(w,h)*.07,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='#7c9b80';ctx.beginPath();ctx.moveTo(0,horizon);for(let i=0;i<=20;i++)ctx.lineTo(i*w/20,horizon-12-17*Math.sin(i*.94)-12*Math.cos(i*1.81));ctx.lineTo(w,horizon+2);ctx.lineTo(0,horizon+2);ctx.fill();
+ ctx.fillStyle='#97ad7b';ctx.fillRect(0,horizon,w,h-horizon);
+ function project(z){let p=1/(1+z*.11);return {y:horizon+(h-horizon)*p,x:center+shift*(1-p),wide:w*.55*p};}
+ for(let n=90;n>=0;n--){const z=n*1.4+(1-state.travel%1.4/1.4)*1.4,a=project(z),b=project(z+1.4);ctx.fillStyle=n%2?'#4f8c4e':'#548f50';ctx.fillRect(0,b.y,w,Math.max(1,a.y-b.y));quad(a.x-a.wide*1.12,a.y,a.x+a.wide*1.12,a.y,b.x+b.wide*1.12,b.y,b.x-b.wide*1.12,b.y,n%2?'#b6b9ad':'#adb0a5');quad(a.x-a.wide,a.y,a.x+a.wide,a.y,b.x+b.wide,b.y,b.x-b.wide,b.y,n%2?'#434849':'#444a4b');if(n%5<3){quad(a.x-a.wide*.018,a.y,a.x+a.wide*.018,a.y,b.x+b.wide*.018,b.y,b.x-b.wide*.018,b.y,'#f2e9bb');}}
+ for(let n=20;n>=0;n--){const z=n*8+(8-state.travel%8),p=project(z),scale=p.wide/w;for(const side of [-1,1]){const x=p.x+side*p.wide*1.37;ctx.fillStyle='#76644d';ctx.fillRect(x-4*scale,p.y-75*scale,8*scale,75*scale);ctx.fillStyle=side<0?'#41643f':'#537445';ctx.beginPath();ctx.arc(x,p.y-80*scale,34*scale,0,6.29);ctx.fill();}}
+ }
+function quad(...p){ctx.fillStyle=p.pop();ctx.beginPath();ctx.moveTo(p[0],p[1]);for(let i=2;i<p.length;i+=2)ctx.lineTo(p[i],p[i+1]);ctx.closePath();ctx.fill()}
+function updateHud(){const rpm=.8+state.speed/13+(state.hold.has('gas')?.34:0);$('speed').textContent=String(Math.round(state.speed));$('distance').innerHTML=state.dist.toFixed(2)+' <small>km</small>';$('rpm').textContent=rpm.toFixed(1);$('speedArc').setAttribute('stroke-dasharray',Math.min(100,state.speed/70*100)+' 100');$('rpmArc').setAttribute('stroke-dasharray',Math.min(100,rpm/7*100)+' 100');$('gear').textContent=state.gear;$('driveState').textContent=state.busy?'LOADING':state.speed>1?'DRIVING':'READY';$('wheel').style.transform='rotate('+state.steer*110+'deg)';$('wheel').setAttribute('aria-valuenow',String(Math.round(state.steer*100)));$('direction').textContent=['N','NE','E','SE','S','SW','W','NW'][Math.round(((state.heading%360+360)%360)/45)%8];if(osc&&ctxAudio){osc.frequency.setTargetAtTime(32+rpm*15,ctxAudio.currentTime,.12);engineGain.gain.setTargetAtTime(state.sound?.035+state.speed*.0005:0,ctxAudio.currentTime,.15);}}
+let prev=performance.now();
+function frame(now){let dt=clamp((now-prev)/1000,0,.06);prev=now;
+ if(!state.paused){let gas=state.hold.has('gas'),brake=state.hold.has('brake'),left=state.hold.has('left'),right=state.hold.has('right');if(!dragging){let target=(right?1:0)-(left?1:0);state.steer+=(target-state.steer)*Math.min(1,dt*5)}
+ state.speed=clamp(state.speed+(brake?-32:gas?13:-7)*dt,0,state.gear==='R'?16:state.mode==='live'?35:state.mode==='karta'?85:70);
+ if(state.mode==='practice'){state.travel+=state.speed*dt*.65*(state.gear==='D'?1:-1);state.dist+=state.speed*dt/3600;state.heading=(state.heading+state.steer*state.speed*dt*.40+360)%360;state.offset=clamp(state.offset+state.steer*state.speed*dt*.035,-3.5,3.5);}
+ else if(state.mode==='karta'&&window.kartaTick){window.kartaTick(now,dt)}
+ else if(state.mode==='live'&&panorama&&!state.busy){if(state.speed>1||Math.abs(state.steer)>.1){state.heading=(state.heading+state.steer*dt*48+360)%360;panorama.setPov({heading:state.heading,pitch:0});}let interval=Math.max(900,4200-state.speed*90);if(state.speed>1&&now-lastStep>interval)advancePanorama(now);}
+ }
+ if(state.busy&&now-pendingSince>10000){state.busy=false;state.speed=0;$('roadStatus').textContent='Street View took too long. Try again.'}
+ if(state.mode==='practice')drawPractice();updateHud();requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+function advancePanorama(now){if(!panorama)return;lastStep=now;let links=(panorama.getLinks()||[]).filter(l=>l.pano&&Number.isFinite(l.heading));if(!links.length){state.speed=0;$('roadStatus').textContent='No linked road in this direction';return}
+ let target=(state.heading+(state.gear==='R'?180:0))%360;links.sort((a,b)=>Math.abs(angleDelta(a.heading,target))-Math.abs(angleDelta(b.heading,target)));let next=links[0];if(Math.abs(angleDelta(next.heading,target))>80){state.speed=0;$('roadStatus').textContent='Turn toward a connected road';return}state.busy=true;pendingSince=now;panorama.setPano(next.pano);
+}
+function haversine(a,b){let r=Math.PI/180,p=(b.lat()-a.lat())*r,l=(b.lng()-a.lng())*r,q=Math.sin(p/2)**2+Math.cos(a.lat()*r)*Math.cos(b.lat()*r)*Math.sin(l/2)**2;return 6371*2*Math.atan2(Math.sqrt(clamp(q,0,1)),Math.sqrt(1-clamp(q,0,1)))}
+function setLivePanorama(result,label){if(window.hideKarta)window.hideKarta();$('practice').hidden=true;$('street').hidden=false;state.mode='live';state.gear='D';state.speed=0;state.dist=0;state.heading=result.tiles?.centerHeading||0;state.busy=false;$('mode').textContent='LIVE STREET VIEW';$('place').textContent=label;$('roadStatus').textContent='Panorama-based driving';lastPano='';lastPosition=null;
+ if(!panorama){panorama=new google.maps.StreetViewPanorama($('street'),{pano:result.location.pano,pov:{heading:state.heading,pitch:0},zoom:1,visible:true,addressControl:false,fullscreenControl:false,linksControl:true,panControl:true,zoomControl:false,enableCloseButton:false,motionTracking:false,motionTrackingControl:false,clickToGo:false,scrollwheel:false});
+ panorama.addListener('pano_changed',()=>{if(state.mode!=='live')return;const p=panorama.getPano();if(p!==lastPano){const pos=panorama.getPosition();if(pos&&lastPosition){const delta=haversine(lastPosition,pos);if(delta<1)state.dist+=delta;}if(pos)lastPosition=pos;lastPano=p;state.busy=false;lastStep=performance.now();$('roadStatus').textContent='Street View • available panoramas';}});
+ panorama.addListener('status_changed',()=>{if(state.mode==='live'&&panorama.getStatus()!=='OK'){state.busy=false;state.speed=0;$('roadStatus').textContent='Street View unavailable';}});
+ panorama.addListener('pov_changed',()=>{if(state.mode==='live')state.heading=panorama.getPov().heading;});
+ }else{panorama.setVisible(true);panorama.setPano(result.location.pano);panorama.setPov({heading:state.heading,pitch:0});}
+ lastPosition=panorama.getPosition()||null;lastPano=panorama.getPano()||'';$('menu').close();state.paused=false;
+}
+function loadGoogle(key){if(apiReady&&key===apiKey)return Promise.resolve();if(googleScript&&key!==apiKey)return Promise.reject(new Error('Reload the page to use a different API key.'));apiKey=key;
+ return new Promise((res,rej)=>{let timer=setTimeout(()=>rej(new Error('Google Maps did not load. Check connectivity and API key.')),18000);window.gm_authFailure=()=>{clearTimeout(timer);rej(new Error('Google rejected the API key or billing/referrer restrictions.'));};window.initIndCity=()=>{clearTimeout(timer);apiReady=true;res();};googleScript=document.createElement('script');googleScript.src='https://maps.googleapis.com/maps/api/js?key='+encodeURIComponent(key)+'&loading=async&callback=initIndCity&v=weekly';googleScript.async=true;googleScript.onerror=()=>{clearTimeout(timer);rej(new Error('Could not load Google Maps.'));};document.head.appendChild(googleScript);});}
+$('startLive').onclick=async()=>{const key=$('key').value.trim();if(!key||!$('confirm').checked){$('error').textContent='Enter a valid key and confirm potential usage charges.';return}let city=$('city'),coords=city.value==='custom'?[$('lat').valueAsNumber,$('lng').valueAsNumber]:city.value.split(',').map(Number);if(!coords.every(Number.isFinite)||Math.abs(coords[0])>90||Math.abs(coords[1])>180){$('error').textContent='Enter valid latitude and longitude.';return}$('startLive').disabled=true;$('error').textContent='Connecting to Google Street View…';try{await loadGoogle(key);service=new google.maps.StreetViewService();const response=await new Promise((resolve,reject)=>service.getPanorama({location:{lat:coords[0],lng:coords[1]},radius:100,preference:google.maps.StreetViewPreference.NEAREST},(data,status)=>status==='OK'&&data?resolve(data):reject(new Error('No Street View result ('+status+'). Check coverage and API access.'))));setLivePanorama(response,city.value==='custom'?'Custom location':city.options[city.selectedIndex].text);$('error').textContent='';}catch(e){$('error').textContent=e.message;}finally{$('startLive').disabled=false;}};
+$('city').onchange=()=>$('coords').hidden=$('city').value!=='custom';
+function practiceMode(){if(window.hideKarta)window.hideKarta();if(panorama)panorama.setVisible(false);state.mode='practice';state.gear='D';state.speed=0;state.dist=0;state.travel=0;state.offset=0;state.heading=0;state.busy=false;$('mode').textContent='PRACTICE MODE';$('place').textContent='Training Circuit';$('roadStatus').textContent='Simulated road • no API requests';$('street').hidden=true;$('practice').hidden=false;$('menu').close();state.paused=false;resize();}
+$('startPractice').onclick=practiceMode;
+function release(){state.hold.clear();document.querySelectorAll('.active').forEach(b=>b.classList.remove('active'));dragging=false;wheelPtr=null}
+function openMenu(){release();state.paused=true;state.speed=0;$('menu').showModal()}
+$('settings').onclick=openMenu;$('location').onclick=openMenu;$('close').onclick=()=>$('menu').close();$('menu').addEventListener('close',()=>state.paused=false);
+function setHold(name,on){if(on&&!state.paused)state.hold.add(name);else state.hold.delete(name);document.querySelectorAll('[data-hold="'+name+'"]').forEach(el=>el.classList.toggle('active',on&&!state.paused))}
+document.querySelectorAll('[data-hold]').forEach(b=>{const name=b.dataset.hold;b.addEventListener('pointerdown',e=>{e.preventDefault();b.setPointerCapture(e.pointerId);setHold(name,true)});for(let ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,()=>setHold(name,false));});
+const codes={ArrowUp:'gas',KeyW:'gas',ArrowDown:'brake',KeyS:'brake',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+window.addEventListener('keydown',e=>{if(state.paused||['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;if(codes[e.code]){e.preventDefault();setHold(codes[e.code],true);}if(e.code==='Space'){e.preventDefault();setHold('brake',true);}if(e.code==='KeyR'&&!e.repeat)toggleGear();if(e.code==='KeyH'&&!e.repeat)horn();if(e.code==='KeyC'&&!e.repeat)nextCamera();if(e.code==='KeyQ'&&!e.repeat)window.kartaTurn?.(-1);if(e.code==='KeyE'&&!e.repeat)window.kartaTurn?.(1)});
+window.addEventListener('keyup',e=>{if(codes[e.code])setHold(codes[e.code],false);if(e.code==='Space')setHold('brake',false)});
+window.addEventListener('blur',()=>{release();state.speed=0});document.addEventListener('visibilitychange',()=>{if(document.hidden){release();state.speed=0}});
+const wheel=$('wheel');wheel.addEventListener('pointerdown',e=>{e.preventDefault();dragging=true;wheelPtr=e.pointerId;wheel.setPointerCapture(e.pointerId);turn(e)});function turn(e){const r=wheel.getBoundingClientRect();state.steer=clamp((e.clientX-r.left-r.width/2)/(r.width*.33),-1,1)}wheel.addEventListener('pointermove',e=>{if(dragging&&e.pointerId===wheelPtr)turn(e)});for(let ev of ['pointerup','pointercancel','lostpointercapture'])wheel.addEventListener(ev,()=>{dragging=false;wheelPtr=null});
+function toggleGear(){state.speed=0;state.gear=state.gear==='D'?'R':'D';if(window.kartaGear)window.kartaGear();}$('reverse').onclick=toggleGear;$('reset').onclick=()=>{state.speed=0;state.dist=0;state.travel=0;state.offset=0;state.gear='D'};
+function audio(){if(ctxAudio)return;ctxAudio=new (window.AudioContext||window.webkitAudioContext)();osc=ctxAudio.createOscillator();osc.type='sawtooth';engineFilter=ctxAudio.createBiquadFilter();engineFilter.type='lowpass';engineFilter.frequency.value=150;engineGain=ctxAudio.createGain();engineGain.gain.value=0;osc.connect(engineFilter).connect(engineGain).connect(ctxAudio.destination);osc.start()}
+$('sound').onclick=()=>{try{audio();ctxAudio.resume();state.sound=!state.sound;$('sound').innerHTML='SOUND<br>'+(state.sound?'ON':'OFF')}catch{}};
+function horn(){try{audio();ctxAudio.resume();let o=ctxAudio.createOscillator(),g=ctxAudio.createGain();o.frequency.value=350;o.type='triangle';g.gain.setValueAtTime(.15,ctxAudio.currentTime);g.gain.exponentialRampToValueAtTime(.001,ctxAudio.currentTime+.28);o.connect(g).connect(ctxAudio.destination);o.start();o.stop(ctxAudio.currentTime+.30)}catch{}}
+$('horn').onclick=horn;
+
+let cameraIndex=0;
+function nextCamera(){cameraIndex=(cameraIndex+1)%3;const modes=['COCKPIT','WINDSHIELD','CHASE · SIMULATED OVERLAY'];document.body.dataset.camera=String(cameraIndex);$('camera').textContent='CAM · '+(cameraIndex+1);$('cameraMode').textContent=modes[cameraIndex];$('chaseCar').toggleAttribute('hidden',cameraIndex!==2);resize();window.dispatchEvent(new Event('resize'));}
+$('camera').onclick=nextCamera;
+$('turnLeft').onclick=()=>window.kartaTurn?.(-1);$('turnRight').onclick=()=>window.kartaTurn?.(1);
